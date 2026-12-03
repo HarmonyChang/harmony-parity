@@ -1,0 +1,51 @@
+# Dependencies
+node_modules/
+web/node_modules/
+engine/vendor/
+
+# Build outputs
+dist/
+build/
+bin/
+web/dist/
+engine/bin/
+macos/.build/
+macos/build/
+*.exe
+*.dmg
+*.msi
+*.app
+
+# Runtime & local databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+
+# Environment & secrets (keep *.example tracked)
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+
+# Temporary workspace
+.tmp/
+tmp/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# AI local configs
+.claude/
+.cursor/
+.codex/
+.gemini/
