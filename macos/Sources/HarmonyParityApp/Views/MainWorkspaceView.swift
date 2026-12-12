@@ -54,6 +54,13 @@ struct MainWorkspaceView: View {
                 .help("刷新连接列表与审计记录 (⌘R)")
 
                 Button {
+                    state.showingProdSecuritySettingsSheet = true
+                } label: {
+                    Label("生产安全锁", systemImage: state.prodGuardConfigured ? "lock.shield.fill" : "lock.shield")
+                }
+                .help("配置生产环境专用安全密码与 Touch ID 指纹解锁 (⇧⌘L)")
+
+                Button {
                     state.showingHelpSheet = true
                 } label: {
                     Label("使用帮助", systemImage: "questionmark.circle")
@@ -79,6 +86,12 @@ struct MainWorkspaceView: View {
         }
         .sheet(isPresented: $state.showingVersionSheet) {
             VersionCheckSheetView(state: state)
+        }
+        .sheet(isPresented: $state.showingProdSecuritySettingsSheet) {
+            ProdSecuritySettingsSheetView(state: state)
+        }
+        .sheet(item: $state.pendingProdUnlock) { unlockReq in
+            ProdUnlockSheetView(state: state, request: unlockReq)
         }
     }
 

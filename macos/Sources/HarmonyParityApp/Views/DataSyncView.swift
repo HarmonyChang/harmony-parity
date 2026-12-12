@@ -3,13 +3,20 @@ import SwiftUI
 struct DataSyncView: View {
     @Bindable var state: AppState
 
+    enum WorkspaceMode: String, CaseIterable, Identifiable {
+        case compareAndSelect = "对比并选数据同步"
+        case bulkEngine = "整库分片 / 高速克隆"
+        var id: String { rawValue }
+    }
+
+    @State private var workspaceMode: WorkspaceMode = .compareAndSelect
+
     @State private var sourceConnID: String = ""
     @State private var targetConnID: String = ""
     @State private var sourceSchemas: [String] = []
     @State private var targetSchemas: [String] = []
     @State private var sourceSchema: String = ""
     @State private var targetSchema: String = ""
-    @State private var confirmTargetName: String = ""
 
     @State private var syncMode: String = "diff_sync"
     @State private var checksumMode: String = "db_side"
@@ -31,11 +38,15 @@ struct DataSyncView: View {
     @State private var profileNameInput: String = ""
 
     @State private var syncTables: [SyncTablePreviewItem] = []
+    @State private var loadingSourceSchemas: Bool = false
+    @State private var loadingTargetSchemas: Bool = false
     @State private var loadingTables: Bool = false
+    @State private var previewTablesTask: Task<Void, Never>?
     @State private var tableSearch: String = ""
     @State private var showSelectAllUnsafeAlert: Bool = false
 
     @State private var starting: Bool = false
+    @State private var showProgressSheet: Bool = false
     @State private var errorMsg: String?
     @State private var activeJobID: String?
     @State private var progress: JobProgressEvent?
@@ -62,16 +73,12 @@ struct DataSyncView: View {
     private var canPreviewTables: Bool {
         guard let s = srcConn, let d = dstConn else { return false }
         return s.dialect == d.dialect && !(s.id == d.id && sourceSchema == targetSchema)
-            && !sourceSchema.isEmpty && !targetSchema.isEmpty && !loadingTables
+            && !sourceSchema.isEmpty && !targetSchema.isEmpty
     }
 
     private var prodBlocked: Bool {
         guard let d = dstConn else { return true }
-        if d.readOnlyLock { return true }
-        if d.envTag == .prod && confirmTargetName.trimmingCharacters(in: .whitespaces) != d.name {
-            return true
-        }
-        return false
+        return d.readOnlyLock
     }
 
     private var canStart: Bool {
@@ -84,20 +91,39 @@ struct DataSyncView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("数据同步与整库高速克隆")
-                            .font(.title2.bold())
-                        Text("默认零配置即可启动；支持千万/亿级大表主键分片校验、O(1) 内存流式归并与 SQLite 断点记录。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
+        VStack(spacing: 0) {
+            // 顶部标题、模式切换与主操作
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("数据对比与同步")
+                        .font(.title2.bold())
+                    Text(workspaceMode == .compareAndSelect
+                        ? "先对比各表真实数据差异（新增 / 修改 / 删除与变更字段），按表、按行精准勾选后再执行同步。"
+                        : "面向千万 / 亿级大表与整库高速克隆：主键分片校验、O(1) 内存流式归并、Remote Agent 与 SQLite 断点续跑。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
 
+                Picker("同步工作模式", selection: $workspaceMode) {
+                    ForEach(WorkspaceMode.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 280)
+
+                if workspaceMode == .bulkEngine {
                     if isRunning, let jobID = activeJobID {
                         HStack(spacing: 8) {
+                            Button {
+                                showProgressSheet = true
+                            } label: {
+                                Label("查看进度弹窗", systemImage: "gauge.with.dots.needle.67percent")
+                            }
+                            .buttonStyle(.borderedProminent)
+
                             Button {
                                 Task { try? await state.api.pauseJob(id: jobID) }
                             } label: {
@@ -126,38 +152,80 @@ struct DataSyncView: View {
                             .disabled(srcConn == nil || dstConn == nil || srcConn?.dialect != dstConn?.dialect)
 
                             Button {
-                                Task { await startJob() }
+                                requestStartJob()
                             } label: {
                                 Label(starting ? "启动中..." : "开始同步", systemImage: "play.fill")
                             }
                             .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
                             .disabled(!canStart)
                         }
                     }
                 }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
 
-                EndpointPairBar(
-                    connections: state.connections,
-                    allowedDialects: [.mysql, .postgres, .oracle],
-                    sourceConnID: $sourceConnID,
-                    targetConnID: $targetConnID,
-                    sourceSchema: $sourceSchema,
-                    targetSchema: $targetSchema,
-                    sourceSchemas: sourceSchemas,
-                    targetSchemas: targetSchemas,
-                    confirmTargetName: $confirmTargetName,
-                    onUnlockTarget: { dst in Task { await state.toggleReadOnlyLock(dst) } },
-                    onEditTarget: { dst in state.openEditConnection(dst) }
-                )
+            EndpointPairBar(
+                connections: state.connections,
+                allowedDialects: [.mysql, .postgres, .oracle],
+                sourceConnID: $sourceConnID,
+                targetConnID: $targetConnID,
+                sourceSchema: $sourceSchema,
+                targetSchema: $targetSchema,
+                sourceSchemas: sourceSchemas,
+                targetSchemas: targetSchemas,
+                prodGuardConfigured: state.prodGuardConfigured,
+                prodBiometricEnabled: state.prodBiometricEnabled,
+                onUnlockTarget: { dst in Task { await state.toggleReadOnlyLock(dst) } },
+                onEditTarget: { dst in state.openEditConnection(dst) },
+                onOpenSecuritySettings: { state.showingProdSecuritySettingsSheet = true }
+            )
+            .padding(.horizontal, 20)
+            .padding(.bottom, 10)
 
-                if let err = errorMsg {
-                    Label(err, systemImage: "xmark.circle.fill")
+            if let err = errorMsg {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.red)
+                    Text(err)
                         .font(.caption)
                         .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("关闭") { errorMsg = nil }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 20)
+                .padding(.bottom, 8)
+            }
 
-                // 实时执行进度面板
+            if workspaceMode == .compareAndSelect {
+                DataDiffWorkspaceView(
+                    state: state,
+                    srcConn: srcConn,
+                    dstConn: dstConn,
+                    sourceSchema: sourceSchema,
+                    targetSchema: targetSchema,
+                    loadingSchemas: loadingSourceSchemas || loadingTargetSchemas,
+                    scopeTables: $syncTables,
+                    loadingScopeTables: loadingTables,
+                    maskRules: maskRules,
+                    onRefreshScopeTables: {
+                        Task { await loadSyncTables() }
+                    }
+                )
+            } else {
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+
+                // 实时执行进度面板（支持一键展开独立进度弹窗）
                 if let p = progress {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
@@ -168,6 +236,11 @@ struct DataSyncView: View {
                             Text(String(format: "%.1f%% (%d / %d 分片)", p.progressPct, p.doneChunks, p.totalChunks))
                                 .font(.system(.callout, design: .monospaced))
                                 .foregroundStyle(.secondary)
+                            Button("展开进度弹窗") {
+                                showProgressSheet = true
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
 
                         ProgressView(value: min(100, max(0, p.progressPct)), total: 100)
@@ -234,7 +307,7 @@ struct DataSyncView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(!canPreviewTables)
+                        .disabled(!canPreviewTables || loadingTables)
                     }
 
                     if syncTables.isEmpty {
@@ -550,10 +623,15 @@ struct DataSyncView: View {
                 }
             }
             .padding(24)
+                }
+            }
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             syncMode = state.preselectedSyncMode
+            if state.preselectedSyncMode == "fast_clone" {
+                workspaceMode = .bulkEngine
+            }
             if !state.preselectedSyncSrcID.isEmpty && sourceConnID.isEmpty {
                 sourceConnID = state.preselectedSyncSrcID
             }
@@ -563,24 +641,30 @@ struct DataSyncView: View {
         }
         .onChange(of: state.preselectedSyncMode) { _, newMode in
             syncMode = newMode
+            if newMode == "fast_clone" {
+                workspaceMode = .bulkEngine
+            }
         }
         .onChange(of: sourceConnID) { _, newID in
+            previewTablesTask?.cancel()
+            loadingTables = false
             syncTables = []
             Task { await loadSchemas(for: newID, isSource: true) }
         }
         .onChange(of: targetConnID) { _, newID in
+            previewTablesTask?.cancel()
+            loadingTables = false
             syncTables = []
             Task { await loadSchemas(for: newID, isSource: false) }
         }
         .onChange(of: sourceSchema) { _, _ in
-            syncTables = []
-            if canPreviewTables { Task { await loadSyncTables() } }
+            scheduleLoadSyncTables()
         }
         .onChange(of: targetSchema) { _, _ in
-            syncTables = []
-            if canPreviewTables { Task { await loadSyncTables() } }
+            scheduleLoadSyncTables()
         }
         .onDisappear {
+            previewTablesTask?.cancel()
             streamTask?.cancel()
         }
         .alert(
@@ -602,6 +686,49 @@ struct DataSyncView: View {
                 .joined(separator: "、")
             let suffix = unsafeSyncTables.count > 5 ? " 等 \(unsafeSyncTables.count) 张表" : ""
             Text("检测到 \(dangerCnt) 张高危表（目标缺失或结构缺列）与 \(warnCnt) 张警告表（无主键直灌）：\(preview)\(suffix)。\n\n是否仍要全部勾选？")
+        }
+        .sheet(isPresented: $showProgressSheet) {
+            if let p = progress, let jobID = activeJobID {
+                let agentLabel: String = {
+                    if let agent = state.agents.first(where: { $0.id == selectedAgentID }) {
+                        return "Remote Agent · \(agent.name)"
+                    }
+                    return "本机内置引擎"
+                }()
+                DataSyncProgressSheetView(
+                    sourceLabel: "\(srcConn?.name ?? "源库").\(sourceSchema)",
+                    targetLabel: "\(dstConn?.name ?? "目标库").\(targetSchema)",
+                    modeLabel: syncMode == "fast_clone" ? "整库高速克隆" : "分片差异同步",
+                    executorLabel: agentLabel,
+                    progress: p,
+                    maxRowsPerSec: $maxRowsPerSec,
+                    onThrottleCommit: { limit in
+                        Task { try? await state.api.updateThrottle(jobID: jobID, maxRowsPerSec: limit) }
+                    },
+                    onPause: {
+                        Task { try? await state.api.pauseJob(id: jobID) }
+                    },
+                    onCancel: {
+                        Task { try? await state.api.cancelJob(id: jobID) }
+                    },
+                    onResume: {
+                        Task { await resumeExistingJob(jobID: jobID, retryFailed: false) }
+                    },
+                    onRetryFailed: {
+                        Task { await resumeExistingJob(jobID: jobID, retryFailed: true) }
+                    },
+                    onMinimize: {
+                        showProgressSheet = false
+                    },
+                    onClose: {
+                        showProgressSheet = false
+                    },
+                    onRefreshTables: {
+                        showProgressSheet = false
+                        Task { await loadSyncTables() }
+                    }
+                )
+            }
         }
         .sheet(isPresented: $showSaveProfileSheet) {
             VStack(alignment: .leading, spacing: 14) {
@@ -643,39 +770,91 @@ struct DataSyncView: View {
             targetSchema = ""
         }
         guard !connID.isEmpty else { return }
+
+        if isSource { loadingSourceSchemas = true } else { loadingTargetSchemas = true }
+        defer {
+            if isSource { loadingSourceSchemas = false } else { loadingTargetSchemas = false }
+        }
+
         do {
             let res = try await state.api.listSchemas(connectionID: connID)
-            let picked = (!res.defaultSchema.isEmpty && res.schemas.contains(res.defaultSchema))
-                ? res.defaultSchema
-                : (res.schemas.first ?? res.defaultSchema)
+            // 防止切换连接过快导致旧请求回写覆盖
+            guard connID == (isSource ? sourceConnID : targetConnID) else { return }
+
+            let connFallback = state.connections.first(where: { $0.id == connID })?.databaseName ?? ""
+            var list = res.schemas
+            let preferred = !res.defaultSchema.isEmpty ? res.defaultSchema : connFallback
+            if list.isEmpty && !preferred.isEmpty {
+                list = [preferred]
+            }
+            let picked = (!preferred.isEmpty && list.contains(preferred))
+                ? preferred
+                : (list.first ?? preferred)
+
             if isSource {
-                sourceSchemas = res.schemas
+                sourceSchemas = list
                 sourceSchema = picked
             } else {
-                targetSchemas = res.schemas
+                targetSchemas = list
                 targetSchema = picked
             }
             errorMsg = nil
         } catch {
-            errorMsg = "拉取 Schema 失败：\(error.localizedDescription)"
+            guard connID == (isSource ? sourceConnID : targetConnID) else { return }
+            errorMsg = "拉取\(isSource ? "源库" : "目标库") Schema 失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func scheduleLoadSyncTables() {
+        previewTablesTask?.cancel()
+        syncTables = []
+        guard canPreviewTables else {
+            loadingTables = false
+            return
+        }
+        previewTablesTask = Task {
+            // 短暂防抖，合并连接切换与库名切换连续触发的请求
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            await loadSyncTables()
         }
     }
 
     private func loadSyncTables() async {
         guard canPreviewTables else { return }
+        let reqSrcID = sourceConnID
+        let reqDstID = targetConnID
+        let reqSrcSchema = sourceSchema
+        let reqDstSchema = targetSchema
+
         loadingTables = true
-        defer { loadingTables = false }
         do {
             let res = try await state.api.previewSyncTables(
-                srcConnID: sourceConnID,
-                dstConnID: targetConnID,
-                srcSchema: sourceSchema,
-                dstSchema: targetSchema
+                srcConnID: reqSrcID,
+                dstConnID: reqDstID,
+                srcSchema: reqSrcSchema,
+                dstSchema: reqDstSchema
             )
+            guard !Task.isCancelled,
+                  reqSrcID == sourceConnID,
+                  reqDstID == targetConnID,
+                  reqSrcSchema == sourceSchema,
+                  reqDstSchema == targetSchema else {
+                return
+            }
             syncTables = res.tables
             errorMsg = nil
+            loadingTables = false
         } catch {
+            guard !Task.isCancelled,
+                  reqSrcID == sourceConnID,
+                  reqDstID == targetConnID,
+                  reqSrcSchema == sourceSchema,
+                  reqDstSchema == targetSchema else {
+                return
+            }
             errorMsg = "加载同步表清单失败：\(error.localizedDescription)"
+            loadingTables = false
         }
     }
 
@@ -707,7 +886,28 @@ struct DataSyncView: View {
         }
     }
 
-    private func startJob() async {
+    private func requestStartJob() {
+        guard canStart, let dst = dstConn else { return }
+        if dst.envTag == .prod {
+            let modeTitle = syncMode == "fast_clone" ? "整库高速克隆" : "数据差异同步"
+            let tableDesc = syncTables.isEmpty ? "全部共有表" : "已选 \(selectedTableNames.count) 张表"
+            let delWarn = allowDelete ? "，并已开启删除目标库多余行" : ""
+            let summary = "向生产库「\(dst.name).\(targetSchema)」执行\(modeTitle)（范围：\(tableDesc)\(delWarn)）。"
+            state.requestProdUnlock(
+                targetConn: dst,
+                actionCode: "data_sync",
+                actionTitle: "启动\(modeTitle)",
+                detailSummary: summary,
+                hasDangerousOps: allowDelete || syncMode == "fast_clone"
+            ) { unlockToken in
+                Task { await startJob(prodUnlockToken: unlockToken) }
+            }
+        } else {
+            Task { await startJob(prodUnlockToken: "") }
+        }
+    }
+
+    private func startJob(prodUnlockToken: String) async {
         starting = true
         errorMsg = nil
         streamTask?.cancel()
@@ -727,7 +927,7 @@ struct DataSyncView: View {
                 maxRowsPerSec: Int64(maxRowsPerSec),
                 maskRules: maskRules,
                 agentID: selectedAgentID,
-                confirmTargetName: confirmTargetName
+                prodUnlockToken: prodUnlockToken
             )
             let initMsg = selectedAgentID.isEmpty ? "已提交引擎，正在规划分片..." : "已下发至 Remote Agent，正在规划内网分片..."
             attachEventStream(jobID: job.id, initialMessage: initMsg)
@@ -795,6 +995,7 @@ struct DataSyncView: View {
             message: initialMessage,
             progressPct: 0
         )
+        showProgressSheet = true
         streamTask = Task {
             do {
                 for try await ev in state.api.streamJobEvents(jobID: jobID) {

@@ -6,7 +6,6 @@ struct RedisSyncView: View {
     @State private var sourceConnID: String = ""
     @State private var targetConnID: String = ""
     @State private var dummySchema: String = ""
-    @State private var confirmTargetName: String = ""
 
     @State private var pattern: String = "*"
     @State private var scanCount: Int = 500
@@ -17,21 +16,21 @@ struct RedisSyncView: View {
 
     @State private var scanning: Bool = false
     @State private var syncing: Bool = false
+    @State private var previewExecuted: Bool = false
     @State private var showSyncConfirm: Bool = false
+    @State private var showSyncProgressSheet: Bool = false
+    @State private var cancellingSync: Bool = false
     @State private var errorMsg: String?
     @State private var preview: RedisPreviewResult?
-    @State private var syncResult: RedisSyncResult?
+    @State private var activeSyncSnapshot: RedisSyncSnapshot?
+    @State private var syncStreamTask: Task<Void, Never>?
 
     private var srcConn: Connection? { state.connections.first { $0.id == sourceConnID } }
     private var dstConn: Connection? { state.connections.first { $0.id == targetConnID } }
 
     private var prodBlocked: Bool {
         guard let d = dstConn else { return true }
-        if d.readOnlyLock { return true }
-        if d.envTag == .prod && confirmTargetName.trimmingCharacters(in: .whitespaces) != d.name {
-            return true
-        }
-        return false
+        return d.readOnlyLock
     }
 
     private var canPreview: Bool {
@@ -40,7 +39,7 @@ struct RedisSyncView: View {
     }
 
     private var canExecute: Bool {
-        canPreview && !prodBlocked
+        canPreview && !prodBlocked && !previewExecuted
     }
 
     var body: some View {
@@ -73,7 +72,7 @@ struct RedisSyncView: View {
                         .disabled(!canPreview)
 
                         Button {
-                            showSyncConfirm = true
+                            requestExecute()
                         } label: {
                             if syncing {
                                 HStack(spacing: 6) {
@@ -81,7 +80,7 @@ struct RedisSyncView: View {
                                     Text("迁移中...")
                                 }
                             } else {
-                                Label("开始安全迁移", systemImage: "bolt.horizontal.circle.fill")
+                                Label(previewExecuted ? "已执行（请刷新扫描）" : "开始安全迁移", systemImage: previewExecuted ? "checkmark.circle" : "bolt.horizontal.circle.fill")
                             }
                         }
                         .buttonStyle(.borderedProminent)
@@ -98,9 +97,11 @@ struct RedisSyncView: View {
                     targetSchema: $dummySchema,
                     sourceSchemas: [],
                     targetSchemas: [],
-                    confirmTargetName: $confirmTargetName,
+                    prodGuardConfigured: state.prodGuardConfigured,
+                    prodBiometricEnabled: state.prodBiometricEnabled,
                     onUnlockTarget: { dst in Task { await state.toggleReadOnlyLock(dst) } },
-                    onEditTarget: { dst in state.openEditConnection(dst) }
+                    onEditTarget: { dst in state.openEditConnection(dst) },
+                    onOpenSecuritySettings: { state.showingProdSecuritySettingsSheet = true }
                 )
 
                 if let err = errorMsg {
@@ -109,25 +110,41 @@ struct RedisSyncView: View {
                         .foregroundStyle(.red)
                 }
 
-                if let res = syncResult {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("迁移已完成（耗时 \(res.elapsedMS) 毫秒）", systemImage: "checkmark.circle.fill")
-                            .font(.headline)
-                            .foregroundStyle(res.failedKeys == 0 ? .green : .orange)
-                        HStack(spacing: 20) {
-                            statBlock("已扫描", "\(res.scannedKeys)")
-                            statBlock("成功同步", "\(res.syncedKeys)")
-                            statBlock("大键安全拆分", "\(res.bigKeysSplit)")
-                            statBlock("跳过已存在", "\(res.skippedExisting)")
-                            statBlock("跳过已过期", "\(res.skippedExpired)")
-                            if res.failedKeys > 0 {
-                                statBlock("失败键数", "\(res.failedKeys)")
+                if let snap = activeSyncSnapshot {
+                    HStack(spacing: 12) {
+                        Image(systemName: snap.status == "DONE" ? "checkmark.circle.fill" : (snap.status == "RUNNING" ? "bolt.horizontal.circle.fill" : "exclamationmark.triangle.fill"))
+                            .foregroundStyle(snap.status == "DONE" ? .green : (snap.status == "RUNNING" ? .blue : .orange))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(snap.status == "RUNNING"
+                                ? "Redis 迁移进行中：已扫描 \(snap.scannedKeys) 键，已同步 \(snap.syncedKeys) 键..."
+                                : "迁移\(LocalizationHelper.jobStatus(snap.status))（耗时 \(snap.elapsedMS) 毫秒）：同步 \(snap.syncedKeys) 键 · 大键拆分 \(snap.bigKeysSplit) · 跳过 \(snap.skippedExisting + snap.skippedExpired) · 失败 \(snap.failedKeys)")
+                                .font(.callout.weight(.medium))
+                            if previewExecuted && snap.isFinished {
+                                Text("为防止误重复执行，请点击右侧「刷新重新扫描对比」后再发起下一轮迁移。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                             }
+                        }
+                        Spacer()
+                        Button("查看进度弹窗") {
+                            showSyncProgressSheet = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        if snap.isFinished {
+                            Button {
+                                Task { await runPreview() }
+                            } label: {
+                                Label("刷新重新扫描对比", systemImage: "arrow.clockwise")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         }
                     }
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background((res.failedKeys == 0 ? Color.green : Color.orange).opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    .background((snap.status == "DONE" ? Color.green : (snap.status == "RUNNING" ? Color.blue : Color.orange)).opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
                 }
 
                 // 参数配置卡片
@@ -236,13 +253,37 @@ struct RedisSyncView: View {
         .onChange(of: state.preselectedRedisSrcID) { _, newVal in
             if !newVal.isEmpty { sourceConnID = newVal }
         }
+        .onChange(of: sourceConnID) { _, _ in previewExecuted = false }
+        .onChange(of: targetConnID) { _, _ in previewExecuted = false }
+        .onChange(of: pattern) { _, _ in previewExecuted = false }
+        .onDisappear {
+            syncStreamTask?.cancel()
+        }
+        .sheet(isPresented: $showSyncProgressSheet) {
+            if let snap = activeSyncSnapshot {
+                RedisSyncProgressSheetView(
+                    snapshot: snap,
+                    isCancelling: cancellingSync,
+                    onCancelRun: {
+                        Task { await cancelActiveRedisRun() }
+                    },
+                    onClose: {
+                        showSyncProgressSheet = false
+                    },
+                    onRefreshPreview: {
+                        showSyncProgressSheet = false
+                        Task { await runPreview() }
+                    }
+                )
+            }
+        }
         .confirmationDialog(
             "确认向目标 Redis「\(dstConn?.name ?? "")」执行迁移？",
             isPresented: $showSyncConfirm,
             titleVisibility: .visible
         ) {
             Button("确认开始迁移") {
-                Task { await runExecute() }
+                Task { await runExecuteAsync(prodUnlockToken: "") }
             }
             Button("取消", role: .cancel) {}
         } message: {
@@ -267,7 +308,7 @@ struct RedisSyncView: View {
     private func runPreview() async {
         scanning = true
         errorMsg = nil
-        syncResult = nil
+        previewExecuted = false
         defer { scanning = false }
         do {
             preview = try await state.api.previewRedisSync(
@@ -282,12 +323,31 @@ struct RedisSyncView: View {
         }
     }
 
-    private func runExecute() async {
+    private func requestExecute() {
+        guard canExecute, let dst = dstConn else { return }
+        if dst.envTag == .prod {
+            let summary = "向生产 Redis「\(dst.name)」迁移匹配模式为 \(pattern) 的键（\(replaceExisting ? "同名键将覆盖写入" : "跳过已存在键")，大键阈值 \(bigKeyThresholdMB) MB）。"
+            state.requestProdUnlock(
+                targetConn: dst,
+                actionCode: "redis_sync",
+                actionTitle: "执行 Redis 键空间迁移",
+                detailSummary: summary,
+                hasDangerousOps: replaceExisting
+            ) { unlockToken in
+                Task { await runExecuteAsync(prodUnlockToken: unlockToken) }
+            }
+        } else {
+            showSyncConfirm = true
+        }
+    }
+
+    private func runExecuteAsync(prodUnlockToken: String) async {
         syncing = true
+        cancellingSync = false
         errorMsg = nil
-        defer { syncing = false }
+        syncStreamTask?.cancel()
         do {
-            let res = try await state.api.executeRedisSync(
+            let initialSnap = try await state.api.startRedisSyncAsync(
                 srcConnID: sourceConnID,
                 dstConnID: targetConnID,
                 pattern: pattern,
@@ -296,13 +356,45 @@ struct RedisSyncView: View {
                 preserveTTL: preserveTTL,
                 skipExpiringUnderMS: skipExpiringSoon ? 5000 : 0,
                 replaceExisting: replaceExisting,
-                confirmTargetName: confirmTargetName
+                prodUnlockToken: prodUnlockToken
             )
-            syncResult = res
-            await state.refreshAll()
-            state.showToast("Redis 迁移完成：共同步 \(res.syncedKeys) 个键")
+            previewExecuted = true
+            activeSyncSnapshot = initialSnap
+            showSyncProgressSheet = true
+
+            syncStreamTask = Task {
+                do {
+                    for try await snap in state.api.streamRedisSyncEvents(runID: initialSnap.runID) {
+                        await MainActor.run {
+                            activeSyncSnapshot = snap
+                            if snap.isFinished {
+                                syncing = false
+                                cancellingSync = false
+                            }
+                        }
+                        if snap.isFinished {
+                            await state.refreshAll()
+                            if snap.status == "DONE" {
+                                state.showToast("Redis 迁移完成：共同步 \(snap.syncedKeys) 个键")
+                            }
+                        }
+                    }
+                } catch {
+                    await MainActor.run {
+                        syncing = false
+                        cancellingSync = false
+                    }
+                }
+            }
         } catch {
+            syncing = false
             errorMsg = error.localizedDescription
         }
+    }
+
+    private func cancelActiveRedisRun() async {
+        guard let runID = activeSyncSnapshot?.runID else { return }
+        cancellingSync = true
+        try? await state.api.cancelRedisSyncRun(runID: runID)
     }
 }

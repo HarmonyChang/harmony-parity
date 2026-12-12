@@ -30,7 +30,6 @@ struct SchemaDiffView: View {
     @State private var targetSchemas: [String] = []
     @State private var sourceSchema: String = ""
     @State private var targetSchema: String = ""
-    @State private var confirmTargetName: String = ""
 
     @State private var ignoreAutoInc: Bool = true
     @State private var ignoreComments: Bool = false
@@ -44,14 +43,18 @@ struct SchemaDiffView: View {
 
     @State private var analyzing: Bool = false
     @State private var applying: Bool = false
+    @State private var snapshotExecuted: Bool = false
     @State private var showSQLSummarySheet: Bool = false
     @State private var showApplyConfirm: Bool = false
+    @State private var showApplyProgressSheet: Bool = false
+    @State private var cancellingApply: Bool = false
     @State private var showSelectAllUnsafeAlert: Bool = false
     @State private var errorMsg: String?
     @State private var analysis: SchemaDiffAnalyzeResult?
     @State private var statements: [DDLStatement] = []
     @State private var tableDiffs: [TableDiff] = []
-    @State private var applyResult: SchemaDiffApplyResult?
+    @State private var activeApplySnapshot: SchemaApplySnapshot?
+    @State private var applyStreamTask: Task<Void, Never>?
 
     private var srcConn: Connection? { state.connections.first { $0.id == sourceConnID } }
     private var dstConn: Connection? { state.connections.first { $0.id == targetConnID } }
@@ -77,11 +80,11 @@ struct SchemaDiffView: View {
 
     private var prodBlocked: Bool {
         guard let d = dstConn else { return true }
-        if d.readOnlyLock { return true }
-        if d.envTag == .prod && confirmTargetName.trimmingCharacters(in: .whitespaces) != d.name {
-            return true
-        }
-        return false
+        return d.readOnlyLock
+    }
+
+    private var canApplySelected: Bool {
+        !selectedStatements.isEmpty && !prodBlocked && !applying && !snapshotExecuted
     }
 
     private var visibleTables: [TableDiff] {
@@ -151,15 +154,15 @@ struct SchemaDiffView: View {
                         .disabled(selectedStatements.isEmpty)
 
                         Button {
-                            showApplyConfirm = true
+                            requestApplyExecution()
                         } label: {
                             Label(
-                                applying ? "执行中..." : "执行已选",
-                                systemImage: "play.fill"
+                                applying ? "执行中..." : (snapshotExecuted ? "已执行（需重新对比）" : "执行已选"),
+                                systemImage: snapshotExecuted ? "checkmark.circle" : "play.fill"
                             )
                         }
                         .buttonStyle(.bordered)
-                        .disabled(selectedStatements.isEmpty || prodBlocked || applying)
+                        .disabled(!canApplySelected)
                     }
                 }
             }
@@ -175,9 +178,11 @@ struct SchemaDiffView: View {
                 targetSchema: $targetSchema,
                 sourceSchemas: sourceSchemas,
                 targetSchemas: targetSchemas,
-                confirmTargetName: $confirmTargetName,
+                prodGuardConfigured: state.prodGuardConfigured,
+                prodBiometricEnabled: state.prodBiometricEnabled,
                 onUnlockTarget: { dst in Task { await state.toggleReadOnlyLock(dst) } },
-                onEditTarget: { dst in state.openEditConnection(dst) }
+                onEditTarget: { dst in state.openEditConnection(dst) },
+                onOpenSecuritySettings: { state.showingProdSecuritySettingsSheet = true }
             )
             .padding(.horizontal, 20)
             .padding(.bottom, 10)
@@ -218,20 +223,34 @@ struct SchemaDiffView: View {
                 .background(Color.red.opacity(0.08))
             }
 
-            if let res = applyResult {
-                HStack(spacing: 8) {
-                    Image(systemName: res.failed == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(res.failed == 0 ? .green : .red)
-                    Text("执行完成：成功 \(res.applied) 条，失败 \(res.failed) 条（已全部归档至审计日志）。")
-                        .font(.caption)
-                    if let firstErr = res.results.first(where: { $0.status == "FAILED" })?.error {
-                        Text(firstErr).font(.caption).foregroundStyle(.red).lineLimit(1)
-                    }
+            if let snap = activeApplySnapshot, snapshotExecuted {
+                HStack(spacing: 10) {
+                    Image(systemName: snap.status == "DONE" ? "checkmark.circle.fill" : (snap.status == "RUNNING" ? "clock.fill" : "exclamationmark.triangle.fill"))
+                        .foregroundStyle(snap.status == "DONE" ? .green : (snap.status == "RUNNING" ? .blue : .orange))
+                    Text(snap.status == "RUNNING"
+                        ? "正在执行结构变更：已完成 \(snap.appliedCount) / \(snap.totalCount) 条..."
+                        : "本轮变更已执行（成功 \(snap.appliedCount) 条，失败 \(snap.failedCount) 条，跳过 \(snap.skippedCount) 条），当前对比结果已锁定以防重复执行。")
+                        .font(.caption.weight(.medium))
                     Spacer()
+                    Button("查看执行进度") {
+                        showApplyProgressSheet = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    if snap.isFinished {
+                        Button {
+                            Task { await runAnalyze() }
+                        } label: {
+                            Label("刷新重新对比", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
                 }
                 .padding(.horizontal, 20)
-                .padding(.vertical, 7)
-                .background((res.failed == 0 ? Color.green : Color.red).opacity(0.10))
+                .padding(.vertical, 8)
+                .background((snap.status == "DONE" ? Color.green : (snap.status == "RUNNING" ? Color.blue : Color.orange)).opacity(0.10))
             }
 
             Divider()
@@ -269,13 +288,16 @@ struct SchemaDiffView: View {
         .onChange(of: targetConnID) { _, newID in
             Task { await loadSchemas(for: newID, isSource: false) }
         }
+        .onDisappear {
+            applyStreamTask?.cancel()
+        }
         .sheet(isPresented: $showSQLSummarySheet) {
             SchemaDiffSQLSheetView(
                 srcLabel: "\(srcConn?.name ?? "").\(sourceSchema)",
                 dstLabel: "\(dstConn?.name ?? "").\(targetSchema)",
                 selectedTableCount: selectedTableCount,
                 statements: selectedStatements,
-                canApplyDirectly: !prodBlocked && !applying,
+                canApplyDirectly: canApplySelected,
                 onCopy: { count in
                     state.showToast("已复制 \(count) 条变更 SQL 到剪贴板")
                 },
@@ -284,9 +306,27 @@ struct SchemaDiffView: View {
                 },
                 onRequestApply: {
                     showSQLSummarySheet = false
-                    showApplyConfirm = true
+                    requestApplyExecution()
                 }
             )
+        }
+        .sheet(isPresented: $showApplyProgressSheet) {
+            if let snap = activeApplySnapshot {
+                SchemaApplyProgressSheetView(
+                    snapshot: snap,
+                    isCancelling: cancellingApply,
+                    onCancelRun: {
+                        Task { await cancelActiveApplyRun() }
+                    },
+                    onClose: {
+                        showApplyProgressSheet = false
+                    },
+                    onRefreshAndRecompare: {
+                        showApplyProgressSheet = false
+                        Task { await runAnalyze() }
+                    }
+                )
+            }
         }
         .confirmationDialog(
             "确认向目标库执行 \(selectedStatements.count) 条变更语句？",
@@ -294,7 +334,7 @@ struct SchemaDiffView: View {
             titleVisibility: .visible
         ) {
             Button("确认执行", role: selectedStatements.contains(where: { $0.riskLevel == .dangerous }) ? .destructive : nil) {
-                Task { await runApply() }
+                Task { await runApplyAsync(prodUnlockToken: "") }
             }
             Button("取消", role: .cancel) {}
         } message: {
@@ -1218,7 +1258,9 @@ struct SchemaDiffView: View {
     private func runAnalyze() async {
         analyzing = true
         errorMsg = nil
-        applyResult = nil
+        snapshotExecuted = false
+        activeApplySnapshot = nil
+        applyStreamTask?.cancel()
         defer { analyzing = false }
         do {
             let res = try await state.api.analyzeSchemaDiff(
@@ -1241,22 +1283,72 @@ struct SchemaDiffView: View {
         }
     }
 
-    private func runApply() async {
+    private func requestApplyExecution() {
+        guard canApplySelected, let dst = dstConn else { return }
+        let dangerCnt = selectedStatements.filter { $0.riskLevel == .dangerous }.count
+        if dst.envTag == .prod {
+            let summary = "向生产库「\(dst.name).\(targetSchema)」执行 \(selectedStatements.count) 条 DDL 结构变更（涉及 \(selectedTableCount) 张表\(dangerCnt > 0 ? "，含 \(dangerCnt) 条高危语句" : "")）。"
+            state.requestProdUnlock(
+                targetConn: dst,
+                actionCode: "schema_apply",
+                actionTitle: "执行结构变更 SQL",
+                detailSummary: summary,
+                hasDangerousOps: dangerCnt > 0
+            ) { unlockToken in
+                Task { await runApplyAsync(prodUnlockToken: unlockToken) }
+            }
+        } else {
+            showApplyConfirm = true
+        }
+    }
+
+    private func runApplyAsync(prodUnlockToken: String) async {
         guard let a = analysis else { return }
         applying = true
+        cancellingApply = false
         errorMsg = nil
-        defer { applying = false }
+        applyStreamTask?.cancel()
         do {
-            let res = try await state.api.applySchemaDiff(
+            let initialSnap = try await state.api.startSchemaApplyAsync(
                 diffID: a.diffID,
                 statementIDs: selectedStatements.map(\.id),
-                confirmTargetName: confirmTargetName
+                prodUnlockToken: prodUnlockToken
             )
-            applyResult = res
-            await state.refreshAll()
+            snapshotExecuted = true
+            activeApplySnapshot = initialSnap
+            showApplyProgressSheet = true
+
+            applyStreamTask = Task {
+                do {
+                    for try await snap in state.api.streamSchemaApplyEvents(runID: initialSnap.runID) {
+                        await MainActor.run {
+                            activeApplySnapshot = snap
+                            if snap.isFinished {
+                                applying = false
+                                cancellingApply = false
+                            }
+                        }
+                        if snap.isFinished {
+                            await state.refreshAll()
+                        }
+                    }
+                } catch {
+                    await MainActor.run {
+                        applying = false
+                        cancellingApply = false
+                    }
+                }
+            }
         } catch {
+            applying = false
             errorMsg = error.localizedDescription
         }
+    }
+
+    private func cancelActiveApplyRun() async {
+        guard let runID = activeApplySnapshot?.runID else { return }
+        cancellingApply = true
+        try? await state.api.cancelSchemaApplyRun(runID: runID)
     }
 }
 

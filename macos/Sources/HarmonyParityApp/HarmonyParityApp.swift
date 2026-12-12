@@ -58,6 +58,11 @@ struct HarmonyParityApp: App {
         .defaultSize(width: 1320, height: 840)
         .commands {
             CommandGroup(after: .appInfo) {
+                Button("生产环境安全锁设置...") {
+                    appState.showingProdSecuritySettingsSheet = true
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+
                 Button("检查版本与运行状态...") {
                     appState.showingVersionSheet = true
                 }

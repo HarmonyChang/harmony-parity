@@ -49,6 +49,6 @@ HarmonyParity 是面向 **MySQL、PostgreSQL、Oracle 与 Redis** 的开源同�
 1. **零明文凭证**：数据库密码、SSH 私钥口令与 Remote Agent Token 严禁以明文写入 SQLite、YAML 模板、日志文件或浏览器 `localStorage`；本地存储必须走系统钥匙串，仅保留 `secret_ref`。
 2. **数据库驱动与引擎零 CGO 硬约束**：`engine/` 不得引入强制依赖 CGO 或外部动态库（如 Oracle Instant Client / `libpq` / `libsqlite3`）的必选依赖，确保 `harmony-parity` 核心引擎与 Linux 跳板机 Agent 始终可 `CGO_ENABLED=0` 单文件静态分发。
 3. **开源协议合规**：禁止引入 GPL / AGPL 强传染许可证依赖，保持与本项目 `MIT` 协议兼容。
-4. **生产库写入防呆**：任何 `env_tag = prod` 的连接默认启用只读锁；作为写入目标端执行 DDL 或数据同步时，后端 API 必须二次校验 `confirm_target_name` 且必须经过 Dry-Run 预览，禁止绕过。
+4. **生产库写入防呆**：任何 `env_tag = prod` 的连接默认启用只读锁；作为写入目标端执行 DDL、数据同步或 Redis 迁移时，后端 API 必须二次校验一次性 `prod_unlock_token`（桌面端通过专用安全密码或 macOS Touch ID 指纹解锁签发）或兼容无头 CLI 的 `confirm_target_name`，且必须经过 Dry-Run 预览，禁止绕过。
 5. **Redis 与大表安全底线**：Redis 严禁执行 `KEYS *`，必须使用 `SCAN` 与大 Key 拆分保护；关系型千万级大表严禁使用 `LIMIT offset, size` 深分页与全表拉入内存比对。
 6. **本地监听安全**：Local Engine 默认仅绑定 `127.0.0.1`，启用随机 `SessionToken` 与 `Host`/`Origin` 校验，防止跨站请求伪造与 DNS Rebinding。

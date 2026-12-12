@@ -29,40 +29,54 @@ type ServerOptions struct {
 }
 
 type Server struct {
-	opts           ServerOptions
-	store          *store.Store
-	secrets        secret.Store
-	registry       *driver.Registry
-	diffCache      *schemaDiffCache
-	syncMgr        *syncer.Manager
-	ephemeralMu    sync.RWMutex
-	ephemeralConns map[string]driver.ResolvedConnConfig
-	remoteJobMu    sync.RWMutex
-	remoteJobs     map[string]remoteJobRoute
-	handler        http.Handler
+	opts            ServerOptions
+	store           *store.Store
+	secrets         secret.Store
+	registry        *driver.Registry
+	diffCache       *schemaDiffCache
+	schemaApplyRuns *schemaApplyStore
+	dataDiffRuns    *dataDiffStore
+	dataApplyRuns   *dataApplyStore
+	redisSyncRuns   *redisSyncStore
+	prodUnlocks     *prodUnlockStore
+	syncMgr         *syncer.Manager
+	ephemeralMu     sync.RWMutex
+	ephemeralConns  map[string]driver.ResolvedConnConfig
+	remoteJobMu     sync.RWMutex
+	remoteJobs      map[string]remoteJobRoute
+	handler         http.Handler
 }
 
 func NewServer(opts ServerOptions, st *store.Store, sec secret.Store, reg *driver.Registry) *Server {
 	if opts.Version == "" {
-		opts.Version = "0.4.0"
+		opts.Version = "0.5.0"
 	}
 	if opts.Mode == "" {
 		opts.Mode = "local"
 	}
 
 	s := &Server{
-		opts:           opts,
-		store:          st,
-		secrets:        sec,
-		registry:       reg,
-		diffCache:      newSchemaDiffCache(),
-		ephemeralConns: make(map[string]driver.ResolvedConnConfig),
-		remoteJobs:     make(map[string]remoteJobRoute),
+		opts:            opts,
+		store:           st,
+		secrets:         sec,
+		registry:        reg,
+		diffCache:       newSchemaDiffCache(),
+		schemaApplyRuns: newSchemaApplyStore(),
+		dataDiffRuns:    newDataDiffStore(),
+		dataApplyRuns:   newDataApplyStore(),
+		redisSyncRuns:   newRedisSyncStore(),
+		prodUnlocks:     newProdUnlockStore(),
+		ephemeralConns:  make(map[string]driver.ResolvedConnConfig),
+		remoteJobs:      make(map[string]remoteJobRoute),
 	}
 	s.syncMgr = syncer.NewManager(st, s.openSyncSession)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+
+	mux.HandleFunc("GET /api/v1/security/prod-guard", s.handleGetProdGuardStatus)
+	mux.HandleFunc("POST /api/v1/security/prod-guard/configure", s.handleConfigureProdGuard)
+	mux.HandleFunc("POST /api/v1/security/prod-guard/unlock", s.handleUnlockProdGuard)
 
 	mux.HandleFunc("GET /api/v1/connections", s.handleListConnections)
 	mux.HandleFunc("POST /api/v1/connections", s.handleCreateConnection)
@@ -76,9 +90,24 @@ func NewServer(opts ServerOptions, st *store.Store, sec secret.Store, reg *drive
 
 	mux.HandleFunc("POST /api/v1/schema-diff/analyze", s.handleSchemaDiffAnalyze)
 	mux.HandleFunc("POST /api/v1/schema-diff/{id}/apply", s.handleSchemaDiffApply)
+	mux.HandleFunc("POST /api/v1/schema-diff/{id}/apply-async", s.handleSchemaDiffApplyAsync)
+	mux.HandleFunc("GET /api/v1/schema-apply/{runId}", s.handleGetSchemaApplyRun)
+	mux.HandleFunc("GET /api/v1/schema-apply/{runId}/events", s.handleSchemaApplyEventsStream)
+	mux.HandleFunc("POST /api/v1/schema-apply/{runId}/cancel", s.handleCancelSchemaApplyRun)
+
+	mux.HandleFunc("POST /api/v1/data-diff/analyze", s.handleDataDiffAnalyze)
+	mux.HandleFunc("GET /api/v1/data-diff/{diffId}", s.handleGetDataDiffResult)
+	mux.HandleFunc("GET /api/v1/data-diff/{diffId}/events", s.handleDataDiffEventsStream)
+	mux.HandleFunc("POST /api/v1/data-diff/{diffId}/cancel", s.handleCancelDataDiff)
+	mux.HandleFunc("POST /api/v1/data-diff/{diffId}/apply-async", s.handleDataDiffApplyAsync)
+	mux.HandleFunc("GET /api/v1/data-apply/{runId}/events", s.handleDataApplyEventsStream)
+	mux.HandleFunc("POST /api/v1/data-apply/{runId}/cancel", s.handleCancelDataApplyRun)
 
 	mux.HandleFunc("POST /api/v1/redis-sync/preview", s.handleRedisSyncPreview)
 	mux.HandleFunc("POST /api/v1/redis-sync/execute", s.handleRedisSyncExecute)
+	mux.HandleFunc("POST /api/v1/redis-sync/execute-async", s.handleRedisSyncExecuteAsync)
+	mux.HandleFunc("GET /api/v1/redis-sync/{runId}/events", s.handleRedisSyncEventsStream)
+	mux.HandleFunc("POST /api/v1/redis-sync/{runId}/cancel", s.handleCancelRedisSyncRun)
 
 	mux.HandleFunc("GET /api/v1/agents", s.handleListAgents)
 	mux.HandleFunc("POST /api/v1/agents", s.handleCreateAgent)

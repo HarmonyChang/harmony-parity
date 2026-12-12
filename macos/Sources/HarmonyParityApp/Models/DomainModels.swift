@@ -811,6 +811,349 @@ struct APIErrorResponse: Codable {
     let error: String
 }
 
+struct ProdGuardStatus: Codable {
+    let configured: Bool
+    let biometricEnabled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case configured
+        case biometricEnabled = "biometric_enabled"
+    }
+}
+
+struct ProdUnlockResult: Codable {
+    let unlockToken: String
+    let targetConnID: String
+    let method: String
+    let expiresInSec: Int
+
+    enum CodingKeys: String, CodingKey {
+        case method
+        case unlockToken = "unlock_token"
+        case targetConnID = "target_conn_id"
+        case expiresInSec = "expires_in_sec"
+    }
+}
+
+struct SchemaApplyItemState: Codable, Identifiable {
+    let id: String
+    let tableName: String?
+    let objectName: String
+    let action: String
+    let riskLevel: RiskLevel
+    let sql: String
+    let reason: String
+    let status: String // PENDING | RUNNING | SUCCESS | FAILED | SKIPPED | CANCELLED
+    let elapsedMS: Int64
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, action, sql, reason, status, error
+        case tableName = "table_name"
+        case objectName = "object_name"
+        case riskLevel = "risk_level"
+        case elapsedMS = "elapsed_ms"
+    }
+}
+
+struct SchemaApplySnapshot: Codable, Identifiable {
+    var id: String { runID }
+    let runID: String
+    let diffID: String
+    let targetName: String
+    let targetSchema: String
+    let status: String // RUNNING | DONE | FAILED | CANCELLED
+    let totalCount: Int
+    let appliedCount: Int
+    let failedCount: Int
+    let skippedCount: Int
+    let currentIndex: Int
+    let elapsedMS: Int64
+    let progressPct: Double
+    let errorSummary: String?
+    let items: [SchemaApplyItemState]
+
+    enum CodingKeys: String, CodingKey {
+        case status, items
+        case runID = "run_id"
+        case diffID = "diff_id"
+        case targetName = "target_name"
+        case targetSchema = "target_schema"
+        case totalCount = "total_count"
+        case appliedCount = "applied_count"
+        case failedCount = "failed_count"
+        case skippedCount = "skipped_count"
+        case currentIndex = "current_index"
+        case elapsedMS = "elapsed_ms"
+        case progressPct = "progress_pct"
+        case errorSummary = "error_summary"
+    }
+
+    var isFinished: Bool {
+        ["DONE", "FAILED", "CANCELLED"].contains(status)
+    }
+}
+
+struct RedisSyncSnapshot: Codable, Identifiable {
+    var id: String { runID }
+    let runID: String
+    let srcName: String
+    let dstName: String
+    let pattern: String
+    let status: String // RUNNING | DONE | FAILED | CANCELLED
+    let scannedKeys: Int64
+    let syncedKeys: Int64
+    let bigKeysSplit: Int64
+    let skippedExisting: Int64
+    let skippedExpired: Int64
+    let failedKeys: Int64
+    let elapsedMS: Int64
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case pattern, status, error
+        case runID = "run_id"
+        case srcName = "src_name"
+        case dstName = "dst_name"
+        case scannedKeys = "scanned_keys"
+        case syncedKeys = "synced_keys"
+        case bigKeysSplit = "big_keys_split"
+        case skippedExisting = "skipped_existing"
+        case skippedExpired = "skipped_expired"
+        case failedKeys = "failed_keys"
+        case elapsedMS = "elapsed_ms"
+    }
+
+    var isFinished: Bool {
+        ["DONE", "FAILED", "CANCELLED"].contains(status)
+    }
+}
+
+struct DataDiffRow: Codable, Identifiable, Hashable {
+    let id: String
+    let op: String // INSERT | UPDATE | DELETE
+    let pkDisplay: String
+    let changedColumns: [String]?
+    let sourceValues: [String: String]?
+    let targetValues: [String: String]?
+    var checked: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, op, checked
+        case pkDisplay = "pk_display"
+        case changedColumns = "changed_columns"
+        case sourceValues = "source_values"
+        case targetValues = "target_values"
+    }
+
+    func isColumnChanged(_ col: String) -> Bool {
+        changedColumns?.contains(col) == true
+    }
+}
+
+struct DataDiffTable: Codable, Identifiable, Hashable {
+    var id: String { tableName }
+    let tableName: String
+    let status: String // DIFF | SAME | NO_PK | MISSING_IN_DST | COLUMN_MISMATCH | ERROR
+    let primaryKey: [String]?
+    let columns: [String]?
+    let srcRowCount: Int64
+    let dstRowCount: Int64
+    let insertCount: Int64
+    let updateCount: Int64
+    let deleteCount: Int64
+    let rowsTruncated: Bool
+    let reason: String?
+    var rows: [DataDiffRow]?
+
+    enum CodingKeys: String, CodingKey {
+        case status, columns, reason, rows
+        case tableName = "table_name"
+        case primaryKey = "primary_key"
+        case srcRowCount = "src_row_count"
+        case dstRowCount = "dst_row_count"
+        case insertCount = "insert_count"
+        case updateCount = "update_count"
+        case deleteCount = "delete_count"
+        case rowsTruncated = "rows_truncated"
+    }
+
+    var totalDiffCount: Int64 {
+        insertCount + updateCount + deleteCount
+    }
+}
+
+struct DataDiffProgressSnapshot: Codable, Identifiable {
+    var id: String { diffID }
+    let diffID: String
+    let srcConnID: String
+    let dstConnID: String
+    let srcName: String
+    let dstName: String
+    let srcSchema: String
+    let dstSchema: String
+    let status: String // RUNNING | DONE | FAILED | CANCELLED
+    let totalTables: Int
+    let scannedTables: Int
+    let diffTableCount: Int
+    let sameTableCount: Int
+    let totalInserts: Int64
+    let totalUpdates: Int64
+    let totalDeletes: Int64
+    let currentTable: String?
+    let progressPct: Double
+    let elapsedMS: Int64
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case status, error
+        case diffID = "diff_id"
+        case srcConnID = "src_conn_id"
+        case dstConnID = "dst_conn_id"
+        case srcName = "src_name"
+        case dstName = "dst_name"
+        case srcSchema = "src_schema"
+        case dstSchema = "dst_schema"
+        case totalTables = "total_tables"
+        case scannedTables = "scanned_tables"
+        case diffTableCount = "diff_table_count"
+        case sameTableCount = "same_table_count"
+        case totalInserts = "total_inserts"
+        case totalUpdates = "total_updates"
+        case totalDeletes = "total_deletes"
+        case currentTable = "current_table"
+        case progressPct = "progress_pct"
+        case elapsedMS = "elapsed_ms"
+    }
+
+    var isFinished: Bool {
+        ["DONE", "FAILED", "CANCELLED"].contains(status)
+    }
+}
+
+struct DataDiffFullResult: Codable {
+    let diffID: String
+    let srcConnID: String
+    let dstConnID: String
+    let srcName: String
+    let dstName: String
+    let srcSchema: String
+    let dstSchema: String
+    let status: String
+    let totalTables: Int
+    let scannedTables: Int
+    let diffTableCount: Int
+    let sameTableCount: Int
+    let totalInserts: Int64
+    let totalUpdates: Int64
+    let totalDeletes: Int64
+    let elapsedMS: Int64
+    let error: String?
+    let tables: [DataDiffTable]?
+
+    enum CodingKeys: String, CodingKey {
+        case status, error, tables
+        case diffID = "diff_id"
+        case srcConnID = "src_conn_id"
+        case dstConnID = "dst_conn_id"
+        case srcName = "src_name"
+        case dstName = "dst_name"
+        case srcSchema = "src_schema"
+        case dstSchema = "dst_schema"
+        case totalTables = "total_tables"
+        case scannedTables = "scanned_tables"
+        case diffTableCount = "diff_table_count"
+        case sameTableCount = "same_table_count"
+        case totalInserts = "total_inserts"
+        case totalUpdates = "total_updates"
+        case totalDeletes = "total_deletes"
+        case elapsedMS = "elapsed_ms"
+    }
+}
+
+struct DataDiffTableSelectionPayload: Encodable {
+    let tableName: String
+    let mode: String // rows | full_table
+    let rowIDs: [String]
+    let allowDelete: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case tableName = "table_name"
+        case rowIDs = "row_ids"
+        case allowDelete = "allow_delete"
+    }
+}
+
+struct DataApplyTableState: Codable, Identifiable {
+    var id: String { tableName }
+    let tableName: String
+    let mode: String
+    let plannedRows: Int64
+    let insertedRows: Int64
+    let updatedRows: Int64
+    let deletedRows: Int64
+    let status: String // PENDING | RUNNING | DONE | FAILED | SKIPPED | CANCELLED
+    let elapsedMS: Int64
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case mode, status, error
+        case tableName = "table_name"
+        case plannedRows = "planned_rows"
+        case insertedRows = "inserted_rows"
+        case updatedRows = "updated_rows"
+        case deletedRows = "deleted_rows"
+        case elapsedMS = "elapsed_ms"
+    }
+}
+
+struct DataApplySnapshot: Codable, Identifiable {
+    var id: String { runID }
+    let runID: String
+    let diffID: String
+    let srcName: String
+    let dstName: String
+    let dstSchema: String
+    let status: String // RUNNING | DONE | FAILED | CANCELLED
+    let totalTables: Int
+    let doneTables: Int
+    let failedTables: Int
+    let skippedTables: Int
+    let insertedRows: Int64
+    let updatedRows: Int64
+    let deletedRows: Int64
+    let currentTable: String?
+    let progressPct: Double
+    let elapsedMS: Int64
+    let errorSummary: String?
+    let tables: [DataApplyTableState]
+
+    enum CodingKeys: String, CodingKey {
+        case status, tables
+        case runID = "run_id"
+        case diffID = "diff_id"
+        case srcName = "src_name"
+        case dstName = "dst_name"
+        case dstSchema = "dst_schema"
+        case totalTables = "total_tables"
+        case doneTables = "done_tables"
+        case failedTables = "failed_tables"
+        case skippedTables = "skipped_tables"
+        case insertedRows = "inserted_rows"
+        case updatedRows = "updated_rows"
+        case deletedRows = "deleted_rows"
+        case currentTable = "current_table"
+        case progressPct = "progress_pct"
+        case elapsedMS = "elapsed_ms"
+        case errorSummary = "error_summary"
+    }
+
+    var isFinished: Bool {
+        ["DONE", "FAILED", "CANCELLED"].contains(status)
+    }
+}
+
 enum LocalizationHelper {
     static func ddlAction(_ raw: String) -> String {
         switch raw.uppercased() {
@@ -829,6 +1172,8 @@ enum LocalizationHelper {
         case "DONE": return "已完成"
         case "FAILED": return "执行失败"
         case "CANCELLED": return "已取消"
+        case "SUCCESS": return "成功"
+        case "SKIPPED": return "已跳过"
         default: return raw
         }
     }
@@ -848,8 +1193,11 @@ enum LocalizationHelper {
         case "connection.update": return "更新连接"
         case "connection.delete": return "删除连接"
         case "connection.import_navicat": return "导入 Navicat 连接"
+        case "security.prod_guard_config": return "配置生产安全锁"
+        case "security.prod_unlock": return "生产环境安全解锁"
         case "schema_diff.apply": return "执行结构变更"
         case "cli.schema_diff.apply": return "CLI 执行结构变更"
+        case "data_diff.apply": return "精准数据同步"
         case "data_sync.start": return "启动数据同步"
         case "data_sync.remote_dispatch": return "远程 Agent 下发同步"
         case "data_sync.resume": return "断点续跑同步"

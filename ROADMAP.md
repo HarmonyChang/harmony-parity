@@ -4,7 +4,7 @@
 
 ## 当前状态快照
 
-- **当前阶段**：**项目已正式更名为 `harmony-parity`（产品名 `HarmonyParity`，Bundle ID `com.harmonychang.harmonyparity`），M0--M4 全部核心工程能力已落地并打包 `v0.4.0`** -- 涵盖四库纯 Go 零 CGO 同步引擎、原生 Apple Silicon SwiftUI 桌面端、类 Navicat 结构对比与表级全选保护、字段级脱敏管道、YAML Job Profile、无头 CLI、Remote Agent 跳板机任务代理、Linux 静态交叉编译与 macOS `.dmg` 安装镜像；并内置旧 `DBParity` 状态库与系统钥匙串无感迁移。
+- **当前阶段**：**`HarmonyParity v0.5.0` 已落地打包发布** -- 在四库零 CGO 引擎、原生 SwiftUI 桌面端、类 Navicat 结构对比、字段脱敏、YAML Profile、无头 CLI 与 Remote Agent 基础上，全面升级生产环境专用安全密码 + macOS Touch ID 指纹解锁、全模块统一实时 SSE 执行进度弹窗（含完成后刷新重对比与防重复执行锁定），以及同步前可视化数据对比与按表 / 按行精准选择同步。
 - **待开展项**：连接真实 MySQL / PostgreSQL / Oracle / Redis 实例执行端到端实库回归与千万 / 亿级大表压测调优。
 - **当前阻塞**：无。
 
@@ -34,6 +34,10 @@
 
 ## 最近完成
 
+- `2026-12-12 15:22` 发布 `v0.5.0`：
+  - 生产环境写入防呆升级为「专用安全密码（`scrypt` 哈希存于系统钥匙串）+ macOS Touch ID 指纹」统一解锁弹窗与一次性票据（`prod_unlock_token`），移除手动输入连接名，新增顶部「生产安全锁（`⇧⌘L`）」设置面板（CLI 保持兼容 `--confirm-target`）；
+  - 结构对比、数据同步与 Redis 迁移统一升级为异步 SSE 实时进度弹窗，支持中途安全中止，执行结束后提供「刷新重新对比」与「关闭（并锁定旧快照防误重复执行）」；
+  - 新增「对比并选数据同步」工作区（分片摘要短路 + 流式逐行归并 + 变更字段橙色高亮对照 + 按表/按行独立勾选无损强类型写入 + 大表截断保护与整表分片切换），并修复连续切换库名时的表清单扫描竞态。
 - `2026-12-03 16:01` 统一开源协议为 MIT（与远端 GitHub 仓库及 `HarmonyTerm` 保持一致，同步更新 `LICENSE`、项目文档、`Info.plist` 与版本检查面板），正式安装签名版 `HarmonyParity.app` 至 `/Applications/HarmonyParity.app` 并清理旧 `DBParity` 备份目录与临时构建包。
 - `2026-12-03 14:52` 升级应用图标为「Harmony 全家桶同款扁平极光矢量版」：新增可复现 CoreGraphics 渲染脚本 `scripts/generate-macos-icon.swift`，严格对齐 `HarmonyTerm` / `Harmony Merge` 的 9.5% 留白、0.225 圆角、`#131B22 -> #0B1015` 深海墨蓝渐变、`#38BDF8` 细描边与 `#2DD4BF -> #60A5FA` 极光青蓝渐变，绘制带平行立体穿插缝隙的数学相切双轨对等环，并重编 `iconfile.icns`、`HarmonyParity.app` 与 DMG。
 - `2026-12-03 14:41` 整体品牌更名为 `harmony-parity` / `HarmonyParity`：迁移仓库目录、Go 模块路径（`github.com/HarmonyChang/harmony-parity/engine`）、CLI 入口（`cmd/harmony-parity`）、HTTP 令牌头（`X-HarmonyParity-Token`）、SwiftUI 工程（`HarmonyParityApp`）、`Bundle ID`（`com.harmonychang.harmonyparity`）、钥匙串服务名（`com.harmonychang.harmonyparity.secrets`）与全部打包脚本；同时内置旧 `DBParity` SQLite 状态库与系统钥匙串凭证的自动无感迁移，确保已有连接与密码零丢失。
@@ -48,6 +52,7 @@
 
 ## 最近验证
 
+- `2026-12-12 15:22` **验证对象**：`v0.5.0` 全量 Go 竞态单测（含新增 `TestProdGuardPasscodeAndSingleUseUnlockToken`、`TestSchemaApplyRunBroadcastLifecycle`、`TestCompareTableDataAndSelectiveApply`、`TestCompareTableDataTruncatesLargeDiffSafely`）、Linux `amd64` / `arm64` 零 CGO 静态 Agent、原生 SwiftUI `HarmonyParity.app` 与 `HarmonyParity-0.5.0-arm64.dmg` 编译签名及实库 SQL 执行验证；**方式**：执行 `CGO_ENABLED=0 go vet ./...`、`go test -count=1 -race ./...`、`./scripts/build-agent-linux.sh`、`./scripts/build-macos-dmg.sh`、`codesign --verify --deep --strict`、本机安装重启与用户实测执行 SQL；**结果**：全部通过（零编译告警、零数据竞态，内置引擎版本 `harmony-parity 0.5.0`，`HarmonyParity.app` PID 45601 已启动）。
 - `2026-12-03 16:01` **验证对象**：MIT 协议同步后 `HarmonyParity.app` 与 `HarmonyParity-0.4.0-arm64.dmg` 重编签名、本机正式安装、旧 `DBParity` 备份目录逐字节核对清理及源码密钥扫描；**方式**：执行 `./scripts/build-macos-dmg.sh`、`ditto` 安装至 `/Applications/HarmonyParity.app`、`codesign --verify --deep --strict`、`cmp -s` 比对状态库及密钥正则扫描；**结果**：全部通过（零编译告警、签名校验通过、无敏感凭证泄露，`HarmonyParity.app` PID 14843 已启动）。
 - `2026-12-03 14:52` **验证对象**：新版扁平极光矢量图标三兄弟视觉一致性审核、全尺寸 `iconfile.icns` 打包、`HarmonyParity.app` 签名与 `HarmonyParity-0.4.0-arm64.dmg` 重编重启；**方式**：渲染 1024×1024 PNG 并与 `Harmony Merge`、`HarmonyTerm` 拼图核验，`iconutil` 打包 `.icns`，执行 `./scripts/build-macos-dmg.sh` 并重启 `HarmonyParity.app`；**结果**：全部通过（`codesign --verify --deep --strict` 通过，`HarmonyParity.app` PID 8894 已启动）。
 - `2026-12-03 14:41` **验证对象**：更名 `harmony-parity` / `HarmonyParity` 后全量 29 项 Go `-race` 测试、Linux `amd64` / `arm64` 零 CGO 静态代理编译、`HarmonyParity.app` 签名、`HarmonyParity-0.4.0-arm64.dmg` 打包、CLI 版本输出及自动启动；**方式**：执行 `CGO_ENABLED=0 go vet ./...`、`go test -count=1 -race ./...`、`./scripts/build-agent-linux.sh`、`./scripts/build-macos-dmg.sh`、`harmony-parity version` 并打开 `HarmonyParity.app`；**结果**：全部通过（零告警、零数据竞态，`HarmonyParity.app` PID 7558 已启动）。

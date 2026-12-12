@@ -226,6 +226,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		MaskRules         []model.MaskRule `json:"mask_rules"`
 		AgentID           string           `json:"agent_id"`
 		ConfirmTargetName string           `json:"confirm_target_name"`
+		ProdUnlockToken   string           `json:"prod_unlock_token"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -247,8 +248,8 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 强制执行生产库写入防呆校验
-	if err := ValidateWriteTarget(dstConn, req.ConfirmTargetName); err != nil {
+	// 强制执行生产库写入防呆校验（支持一次性解锁票据或 CLI 目标名确认）
+	if err := s.validateWriteAccess(dstConn, req.ConfirmTargetName, req.ProdUnlockToken); err != nil {
 		writeJSONError(w, http.StatusForbidden, err.Error())
 		return
 	}
@@ -269,6 +270,11 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.TrimSpace(req.AgentID) != "" {
+		// 本地已完成防呆鉴权，向 Remote Agent 透传已核验的目标名称作为纵深防线
+		agentConfirm := req.ConfirmTargetName
+		if dstConn.EnvTag == model.EnvProd {
+			agentConfirm = dstConn.Name
+		}
 		job, agentNode, err := s.dispatchJobToAgent(
 			r.Context(),
 			strings.TrimSpace(req.AgentID),
@@ -277,7 +283,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 			req.Tables,
 			req.Mode, req.ChecksumMode,
 			req.AllowDelete, req.Workers, req.ChunkSize, req.MaxRowsPerSec,
-			req.MaskRules, req.ConfirmTargetName,
+			req.MaskRules, agentConfirm,
 		)
 		if err != nil {
 			writeJSONError(w, http.StatusBadGateway, err.Error())

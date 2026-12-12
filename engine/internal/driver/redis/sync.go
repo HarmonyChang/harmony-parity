@@ -199,6 +199,11 @@ func (s *Session) inspectPreviewBatch(ctx context.Context, dst *Session, keys []
 
 // ExecuteSync 基于 SCAN + Pipeline DUMP/RESTORE 执行同构 Redis 迁移，超阈值大键自动降级分批集合写入防止主线程阻塞
 func (s *Session) ExecuteSync(ctx context.Context, dst *Session, opts SyncOptions) (*SyncResult, error) {
+	return s.ExecuteSyncWithProgress(ctx, dst, opts, nil)
+}
+
+// ExecuteSyncWithProgress 在每完成一个 SCAN 批次后回调最新进度快照，供流式 SSE 监控实时展示
+func (s *Session) ExecuteSyncWithProgress(ctx context.Context, dst *Session, opts SyncOptions, onProgress func(SyncResult)) (*SyncResult, error) {
 	normalizeSyncOptions(&opts)
 	start := time.Now()
 	res := &SyncResult{}
@@ -207,10 +212,12 @@ func (s *Session) ExecuteSync(ctx context.Context, dst *Session, opts SyncOption
 
 	for {
 		if ctx.Err() != nil {
+			res.ElapsedMS = time.Since(start).Milliseconds()
 			return res, ctx.Err()
 		}
 		keys, nextCursor, err := s.client.Scan(ctx, cursor, opts.Pattern, opts.ScanCount).Result()
 		if err != nil {
+			res.ElapsedMS = time.Since(start).Milliseconds()
 			return res, fmt.Errorf("Redis SCAN 失败: %w", err)
 		}
 
@@ -225,8 +232,14 @@ func (s *Session) ExecuteSync(ctx context.Context, dst *Session, opts SyncOption
 
 		if len(batch) > 0 {
 			if err := s.syncBatch(ctx, dst, batch, opts, res); err != nil {
+				res.ElapsedMS = time.Since(start).Milliseconds()
 				return res, err
 			}
+		}
+
+		res.ElapsedMS = time.Since(start).Milliseconds()
+		if onProgress != nil {
+			onProgress(*res)
 		}
 
 		if nextCursor == 0 {

@@ -260,6 +260,7 @@ func (s *Server) handleSchemaDiffApply(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		StatementIDs      []string `json:"statement_ids"`
 		ConfirmTargetName string   `json:"confirm_target_name"`
+		ProdUnlockToken   string   `json:"prod_unlock_token"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -277,7 +278,7 @@ func (s *Server) handleSchemaDiffApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 强制执行生产库写入防呆校验，禁止任何绕过
-	if err := ValidateWriteTarget(dstConn, req.ConfirmTargetName); err != nil {
+	if err := s.validateWriteAccess(dstConn, req.ConfirmTargetName, req.ProdUnlockToken); err != nil {
 		writeJSONError(w, http.StatusForbidden, err.Error())
 		return
 	}

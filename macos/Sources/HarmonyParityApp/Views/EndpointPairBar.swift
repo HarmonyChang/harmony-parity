@@ -10,9 +10,11 @@ struct EndpointPairBar: View {
     @Binding var targetSchema: String
     let sourceSchemas: [String]
     let targetSchemas: [String]
-    @Binding var confirmTargetName: String
+    var prodGuardConfigured: Bool = false
+    var prodBiometricEnabled: Bool = false
     var onUnlockTarget: ((Connection) -> Void)? = nil
     var onEditTarget: ((Connection) -> Void)? = nil
+    var onOpenSecuritySettings: (() -> Void)? = nil
 
     private var filtered: [Connection] {
         connections.filter { allowedDialects.contains($0.dialect) }
@@ -86,17 +88,19 @@ struct EndpointPairBar: View {
 
             if let dst = dstConn, dst.readOnlyLock || dst.envTag == .prod {
                 HStack(spacing: 10) {
-                    Image(systemName: dst.readOnlyLock ? "lock.shield.fill" : "exclamationmark.octagon.fill")
+                    Image(systemName: dst.readOnlyLock ? "lock.shield.fill" : (prodBiometricEnabled ? "touchid" : "key.fill"))
                         .foregroundStyle(.red)
                     Text(dst.readOnlyLock
-                        ? "目标端「\(dst.name)」已开启写入只读锁，禁止写入；解除只读锁后才可执行写入\(dst.envTag == .prod ? "（生产库还需输入连接名二次确认）" : "")。"
-                        : "高危提示：目标端「\(dst.name)」为生产环境，执行前请输入目标连接名确认：")
+                        ? "目标端「\(dst.name)」已开启写入只读锁，禁止写入；解除只读锁后才可执行写入\(dst.envTag == .prod ? "（执行前需指纹 / 专用密码解锁）" : "")。"
+                        : (prodGuardConfigured
+                            ? "生产环境防护：目标端「\(dst.name)」为生产库，执行写入时将弹出安全验证（\(prodBiometricEnabled ? "支持 Touch ID 指纹或专用安全密码" : "专用安全密码")）。"
+                            : "生产环境防护：目标端「\(dst.name)」为生产库，首次执行写入时将引导设置专用安全密码（支持 Touch ID 指纹解锁）。"))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.red)
                     Spacer()
                     if dst.readOnlyLock {
                         if let onUnlock = onUnlockTarget {
-                            Button("解除只读锁") {
+                            Button(dst.envTag == .prod ? "验证并解除只读锁" : "解除只读锁") {
                                 onUnlock(dst)
                             }
                             .buttonStyle(.borderedProminent)
@@ -110,10 +114,14 @@ struct EndpointPairBar: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
-                    } else {
-                        TextField("输入 \(dst.name)", text: $confirmTargetName)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 200)
+                    } else if let onSec = onOpenSecuritySettings {
+                        Button {
+                            onSec()
+                        } label: {
+                            Label(prodGuardConfigured ? "安全锁设置" : "立即设置密码", systemImage: "lock.shield")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
                 .padding(.horizontal, 12)

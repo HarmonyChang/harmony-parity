@@ -40,13 +40,18 @@ final class AppState {
     var showingNavicatImportSheet: Bool = false
     var showingHelpSheet: Bool = false
     var showingVersionSheet: Bool = false
+    var showingProdSecuritySettingsSheet: Bool = false
+    var pendingProdUnlock: ProdUnlockRequest?
+
+    var prodGuardConfigured: Bool = false
+    var prodBiometricEnabled: Bool = false
 
     var testResults: [String: TestConnectionResult] = [:]
     var testingConnectionIDs: Set<String> = []
     var toastMessage: String?
 
     var appBundleVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0"
     }
 
     func boot() async {
@@ -73,12 +78,17 @@ final class AppState {
             async let profs = api.listProfiles()
             async let jbs = api.listJobs()
             async let logs = api.listAuditLogs()
+            async let guardStatus = api.getProdGuardStatus()
             self.healthInfo = try await h
             self.connections = try await conns
             self.agents = try await agts
             self.profiles = try await profs
             self.jobs = try await jbs
             self.auditLogs = try await logs
+            if let gs = try? await guardStatus {
+                self.prodGuardConfigured = gs.configured
+                self.prodBiometricEnabled = gs.biometricEnabled
+            }
         } catch {
             showToast("刷新数据失败：\(error.localizedDescription)")
         }
@@ -140,7 +150,43 @@ final class AppState {
         showingNewConnectionSheet = true
     }
 
+    func requestProdUnlock(
+        targetConn: Connection,
+        actionCode: String,
+        actionTitle: String,
+        detailSummary: String,
+        hasDangerousOps: Bool = false,
+        onUnlocked: @escaping (String) -> Void
+    ) {
+        pendingProdUnlock = ProdUnlockRequest(
+            targetConn: targetConn,
+            actionCode: actionCode,
+            actionTitle: actionTitle,
+            detailSummary: detailSummary,
+            hasDangerousOps: hasDangerousOps,
+            onUnlocked: onUnlocked
+        )
+    }
+
     func toggleReadOnlyLock(_ conn: Connection) async {
+        // 解除「生产环境」只读锁前，先走统一的指纹 / 专用密码安全解锁防误触
+        if conn.envTag == .prod && conn.readOnlyLock {
+            requestProdUnlock(
+                targetConn: conn,
+                actionCode: "unlock_readonly",
+                actionTitle: "解除生产只读锁",
+                detailSummary: "解除生产连接「\(conn.name)」的写入只读锁，使其可作为结构变更或数据同步目标端（后续执行实际写入时仍会再次安全验证）。",
+                hasDangerousOps: false
+            ) { [weak self] _ in
+                guard let self else { return }
+                Task { await self.performToggleReadOnlyLock(conn) }
+            }
+            return
+        }
+        await performToggleReadOnlyLock(conn)
+    }
+
+    private func performToggleReadOnlyLock(_ conn: Connection) async {
         let nextLocked = !conn.readOnlyLock
         let sshInput: SSHConfigInput? = conn.ssh.map {
             SSHConfigInput(
@@ -175,7 +221,7 @@ final class AppState {
             if nextLocked {
                 showToast("已为「\(conn.name)」开启写入只读锁")
             } else if conn.envTag == .prod {
-                showToast("已解除「\(conn.name)」的只读锁（写入生产库前仍需输入连接名二次确认）")
+                showToast("已解除「\(conn.name)」的只读锁（执行生产写入时仍需指纹或专用密码解锁）")
             } else {
                 showToast("已解除「\(conn.name)」的只读锁")
             }

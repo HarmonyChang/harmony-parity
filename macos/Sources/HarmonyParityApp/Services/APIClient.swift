@@ -86,11 +86,57 @@ final class APIClient {
         }
     }
 
-    // MARK: - Health & Connections
+    // MARK: - Health & Prod Security Guard
 
     func health() async throws -> HealthInfo {
         try await send("/health")
     }
+
+    func getProdGuardStatus() async throws -> ProdGuardStatus {
+        try await send("/security/prod-guard")
+    }
+
+    func configureProdGuard(
+        currentPasscode: String = "",
+        newPasscode: String = "",
+        biometricEnabled: Bool,
+        biometricVerified: Bool = false
+    ) async throws -> ProdGuardStatus {
+        struct Req: Encodable {
+            let current_passcode: String
+            let new_passcode: String
+            let biometric_enabled: Bool
+            let biometric_verified: Bool
+        }
+        return try await send("/security/prod-guard/configure", method: "POST", body: Req(
+            current_passcode: currentPasscode,
+            new_passcode: newPasscode,
+            biometric_enabled: biometricEnabled,
+            biometric_verified: biometricVerified
+        ))
+    }
+
+    func unlockProdGuard(
+        targetConnID: String,
+        action: String,
+        passcode: String = "",
+        biometricVerified: Bool = false
+    ) async throws -> ProdUnlockResult {
+        struct Req: Encodable {
+            let target_conn_id: String
+            let action: String
+            let passcode: String
+            let biometric_verified: Bool
+        }
+        return try await send("/security/prod-guard/unlock", method: "POST", body: Req(
+            target_conn_id: targetConnID,
+            action: action,
+            passcode: passcode,
+            biometric_verified: biometricVerified
+        ))
+    }
+
+    // MARK: - Connections
 
     func listConnections() async throws -> [Connection] {
         try await send("/connections")
@@ -166,15 +212,189 @@ final class APIClient {
         ))
     }
 
-    func applySchemaDiff(diffID: String, statementIDs: [String], confirmTargetName: String) async throws -> SchemaDiffApplyResult {
+    func applySchemaDiff(diffID: String, statementIDs: [String], confirmTargetName: String = "", prodUnlockToken: String = "") async throws -> SchemaDiffApplyResult {
         struct Req: Encodable {
             let statement_ids: [String]
             let confirm_target_name: String
+            let prod_unlock_token: String
         }
         return try await send("/schema-diff/\(diffID)/apply", method: "POST", body: Req(
             statement_ids: statementIDs,
-            confirm_target_name: confirmTargetName
+            confirm_target_name: confirmTargetName,
+            prod_unlock_token: prodUnlockToken
         ))
+    }
+
+    func startSchemaApplyAsync(diffID: String, statementIDs: [String], prodUnlockToken: String = "") async throws -> SchemaApplySnapshot {
+        struct Req: Encodable {
+            let statement_ids: [String]
+            let prod_unlock_token: String
+        }
+        return try await send("/schema-diff/\(diffID)/apply-async", method: "POST", body: Req(
+            statement_ids: statementIDs,
+            prod_unlock_token: prodUnlockToken
+        ))
+    }
+
+    func cancelSchemaApplyRun(runID: String) async throws {
+        try await sendNoContent("/schema-apply/\(runID)/cancel", method: "POST")
+    }
+
+    func streamSchemaApplyEvents(runID: String) -> AsyncThrowingStream<SchemaApplySnapshot, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let req = try makeRequest(path: "/schema-apply/\(runID)/events", method: "GET")
+                    let (bytes, response) = try await session.bytes(for: req)
+                    guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                        continuation.finish(throwing: APIClientError.invalidResponse)
+                        return
+                    }
+                    for try await line in bytes.lines {
+                        if line.hasPrefix("data: ") {
+                            let jsonStr = String(line.dropFirst(6))
+                            if let data = jsonStr.data(using: .utf8),
+                               let snap = try? JSONDecoder().decode(SchemaApplySnapshot.self, from: data) {
+                                continuation.yield(snap)
+                                if snap.isFinished {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    // MARK: - Data Diff & Selective Apply
+
+    func startDataDiffAnalyze(
+        srcConnID: String,
+        dstConnID: String,
+        srcSchema: String,
+        dstSchema: String,
+        tables: [String],
+        maxRowsPerTable: Int = 500,
+        maskRules: [MaskRule] = []
+    ) async throws -> DataDiffProgressSnapshot {
+        struct Req: Encodable {
+            let src_conn_id: String
+            let dst_conn_id: String
+            let src_schema: String
+            let dst_schema: String
+            let tables: [String]
+            let max_rows_per_table: Int
+            let mask_rules: [MaskRule]
+        }
+        return try await send("/data-diff/analyze", method: "POST", body: Req(
+            src_conn_id: srcConnID,
+            dst_conn_id: dstConnID,
+            src_schema: srcSchema,
+            dst_schema: dstSchema,
+            tables: tables,
+            max_rows_per_table: maxRowsPerTable,
+            mask_rules: maskRules
+        ))
+    }
+
+    func getDataDiffResult(diffID: String) async throws -> DataDiffFullResult {
+        try await send("/data-diff/\(diffID)")
+    }
+
+    func cancelDataDiff(diffID: String) async throws {
+        try await sendNoContent("/data-diff/\(diffID)/cancel", method: "POST")
+    }
+
+    func streamDataDiffEvents(diffID: String) -> AsyncThrowingStream<DataDiffProgressSnapshot, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let req = try makeRequest(path: "/data-diff/\(diffID)/events", method: "GET")
+                    let (bytes, response) = try await session.bytes(for: req)
+                    guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                        continuation.finish(throwing: APIClientError.invalidResponse)
+                        return
+                    }
+                    for try await line in bytes.lines {
+                        if line.hasPrefix("data: ") {
+                            let jsonStr = String(line.dropFirst(6))
+                            if let data = jsonStr.data(using: .utf8),
+                               let snap = try? JSONDecoder().decode(DataDiffProgressSnapshot.self, from: data) {
+                                continuation.yield(snap)
+                                if snap.isFinished {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    func startDataDiffApplyAsync(
+        diffID: String,
+        selections: [DataDiffTableSelectionPayload],
+        prodUnlockToken: String = ""
+    ) async throws -> DataApplySnapshot {
+        struct Req: Encodable {
+            let selections: [DataDiffTableSelectionPayload]
+            let prod_unlock_token: String
+        }
+        return try await send("/data-diff/\(diffID)/apply-async", method: "POST", body: Req(
+            selections: selections,
+            prod_unlock_token: prodUnlockToken
+        ))
+    }
+
+    func cancelDataApplyRun(runID: String) async throws {
+        try await sendNoContent("/data-apply/\(runID)/cancel", method: "POST")
+    }
+
+    func streamDataApplyEvents(runID: String) -> AsyncThrowingStream<DataApplySnapshot, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let req = try makeRequest(path: "/data-apply/\(runID)/events", method: "GET")
+                    let (bytes, response) = try await session.bytes(for: req)
+                    guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                        continuation.finish(throwing: APIClientError.invalidResponse)
+                        return
+                    }
+                    for try await line in bytes.lines {
+                        if line.hasPrefix("data: ") {
+                            let jsonStr = String(line.dropFirst(6))
+                            if let data = jsonStr.data(using: .utf8),
+                               let snap = try? JSONDecoder().decode(DataApplySnapshot.self, from: data) {
+                                continuation.yield(snap)
+                                if snap.isFinished {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
     }
 
     // MARK: - Data Sync Jobs & SSE
@@ -213,7 +433,8 @@ final class APIClient {
         maxRowsPerSec: Int64,
         maskRules: [MaskRule],
         agentID: String,
-        confirmTargetName: String
+        confirmTargetName: String = "",
+        prodUnlockToken: String = ""
     ) async throws -> JobRecord {
         struct Req: Encodable {
             let src_conn_id: String
@@ -230,6 +451,7 @@ final class APIClient {
             let mask_rules: [MaskRule]
             let agent_id: String
             let confirm_target_name: String
+            let prod_unlock_token: String
         }
         return try await send("/jobs", method: "POST", body: Req(
             src_conn_id: srcConnID,
@@ -245,7 +467,8 @@ final class APIClient {
             max_rows_per_sec: maxRowsPerSec,
             mask_rules: maskRules,
             agent_id: agentID,
-            confirm_target_name: confirmTargetName
+            confirm_target_name: confirmTargetName,
+            prod_unlock_token: prodUnlockToken
         ))
     }
 
@@ -303,7 +526,8 @@ final class APIClient {
         preserveTTL: Bool,
         skipExpiringUnderMS: Int64,
         replaceExisting: Bool,
-        confirmTargetName: String
+        confirmTargetName: String = "",
+        prodUnlockToken: String = ""
     ) async throws -> RedisSyncResult {
         struct Req: Encodable {
             let src_conn_id: String
@@ -315,6 +539,7 @@ final class APIClient {
             let skip_expiring_under_ms: Int64
             let replace_existing: Bool
             let confirm_target_name: String
+            let prod_unlock_token: String
         }
         return try await send("/redis-sync/execute", method: "POST", body: Req(
             src_conn_id: srcConnID,
@@ -325,8 +550,81 @@ final class APIClient {
             preserve_ttl: preserveTTL,
             skip_expiring_under_ms: skipExpiringUnderMS,
             replace_existing: replaceExisting,
-            confirm_target_name: confirmTargetName
+            confirm_target_name: confirmTargetName,
+            prod_unlock_token: prodUnlockToken
         ))
+    }
+
+    func startRedisSyncAsync(
+        srcConnID: String,
+        dstConnID: String,
+        pattern: String,
+        scanCount: Int64,
+        bigKeyThresholdMB: Int64,
+        preserveTTL: Bool,
+        skipExpiringUnderMS: Int64,
+        replaceExisting: Bool,
+        prodUnlockToken: String = ""
+    ) async throws -> RedisSyncSnapshot {
+        struct Req: Encodable {
+            let src_conn_id: String
+            let dst_conn_id: String
+            let pattern: String
+            let scan_count: Int64
+            let big_key_threshold_mb: Int64
+            let preserve_ttl: Bool
+            let skip_expiring_under_ms: Int64
+            let replace_existing: Bool
+            let prod_unlock_token: String
+        }
+        return try await send("/redis-sync/execute-async", method: "POST", body: Req(
+            src_conn_id: srcConnID,
+            dst_conn_id: dstConnID,
+            pattern: pattern,
+            scan_count: scanCount,
+            big_key_threshold_mb: bigKeyThresholdMB,
+            preserve_ttl: preserveTTL,
+            skip_expiring_under_ms: skipExpiringUnderMS,
+            replace_existing: replaceExisting,
+            prod_unlock_token: prodUnlockToken
+        ))
+    }
+
+    func cancelRedisSyncRun(runID: String) async throws {
+        try await sendNoContent("/redis-sync/\(runID)/cancel", method: "POST")
+    }
+
+    func streamRedisSyncEvents(runID: String) -> AsyncThrowingStream<RedisSyncSnapshot, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let req = try makeRequest(path: "/redis-sync/\(runID)/events", method: "GET")
+                    let (bytes, response) = try await session.bytes(for: req)
+                    guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                        continuation.finish(throwing: APIClientError.invalidResponse)
+                        return
+                    }
+                    for try await line in bytes.lines {
+                        if line.hasPrefix("data: ") {
+                            let jsonStr = String(line.dropFirst(6))
+                            if let data = jsonStr.data(using: .utf8),
+                               let snap = try? JSONDecoder().decode(RedisSyncSnapshot.self, from: data) {
+                                continuation.yield(snap)
+                                if snap.isFinished {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
     }
 
     func updateThrottle(jobID: String, maxRowsPerSec: Int64) async throws {
